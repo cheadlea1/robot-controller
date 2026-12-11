@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Group 11 Robot Controller</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; padding: 12px; font-family: system-ui, sans-serif; background: #111; color: #eee;
+         max-width: 460px; margin-inline: auto; user-select: none; -webkit-user-select: none; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  button { font: inherit; font-weight: 600; color: #eee; background: #333; border: 0; border-radius: 12px;
+           padding: 14px 6px; touch-action: none; }
+  button.active { background: #1e7ee6; }
+  .row { display: grid; gap: 8px; margin-bottom: 8px; }
+  .two { grid-template-columns: 1fr 1fr; }
+  .pad { grid-template-columns: repeat(3, 1fr); }
+  .pad button { min-height: 72px; }
+  #estop { width: 100%; background: #c62828; font-size: 20px; padding: 18px; margin-bottom: 8px; }
+  #status { margin: 6px 0 10px; color: #ffcc66; }
+  label { display: block; padding: 8px 0; }
+  #log { height: 150px; overflow-y: auto; background: #000; border-radius: 8px; padding: 8px;
+         font: 12px monospace; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>Group 11 Robot Controller</h1>
+<div class="row two">
+  <button id="connect">Connect</button>
+  <button id="disconnect">Disconnect</button>
+</div>
+<div id="status">Not connected</div>
+
+<div class="row two">
+  <button id="low" class="active">Low speed (1)</button>
+  <button id="high">High speed (2)</button>
+</div>
+
+<div class="row pad">
+  <button data-cmd="Q">Arc left</button>
+  <button data-cmd="F">Forward</button>
+  <button data-cmd="E">Arc right</button>
+  <button data-cmd="L">Left</button>
+  <button id="stop">Stop</button>
+  <button data-cmd="R">Right</button>
+  <span></span>
+  <button data-cmd="B">Back</button>
+  <span></span>
+</div>
+
+<button id="estop">EMERGENCY STOP</button>
+<label><input type="checkbox" id="latch"> Latch drive (only for the connection-loss demo)</label>
+<div id="log"></div>
+
+<script>
+const SERVICE = 0xdfb0;      // DFRobot BLE serial service
+const SERIAL_CHAR = 0xdfb1;  // DFRobot BLE serial characteristic
+const HEARTBEAT_MS = 300;    // well under the robot's 2 s timeout
+
+const $ = id => document.getElementById(id);
+let device = null, characteristic = null;
+let timer = null, heldButton = null;
+let writeChain = Promise.resolve();
+let pendingWrites = 0;
+
+function log(text) {
+  const t = new Date();
+  const stamp = t.toLocaleTimeString([], { hour12: false }) + '.' + String(t.getMilliseconds()).padStart(3, '0');
+  $('log').textContent += stamp + '  ' + text + '\n';
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+// Bluetooth writes must not overlap, so they are queued one after another.
+function send(char, isRepeat = false) {
+  if (!characteristic) return;
+  if (isRepeat && pendingWrites > 0) return;  // never pile up heartbeats
+  pendingWrites++;
+  writeChain = writeChain.then(async () => {
+    if (!characteristic) return;
+    const data = new TextEncoder().encode(char);
+    if (characteristic.properties.writeWithoutResponse) {
+      await characteristic.writeValueWithoutResponse(data);
+    } else {
+      await characteristic.writeValueWithResponse(data);
+    }
+    if (!isRepeat) log('sent ' + char);
+  }).catch(err => log('send failed: ' + err.message))
+    .finally(() => pendingWrites--);
+}
+
+function stopRepeating() {
+  clearInterval(timer);
+  timer = null;
+  if (heldButton) heldButton.classList.remove('active');
+  heldButton = null;
+}
+
+function halt(char) {
+  stopRepeating();
+  send(char);
+}
+
+for (const button of document.querySelectorAll('[data-cmd]')) {
+  button.addEventListener('pointerdown', event => {
+    event.preventDefault();
+    if (!characteristic) return;
+    stopRepeating();
+    heldButton = button;
+    button.classList.add('active');
+    send(button.dataset.cmd);
+    timer = setInterval(() => send(button.dataset.cmd, true), HEARTBEAT_MS);
+  });
+  const release = () => {
+    if (heldButton === button && !$('latch').checked) halt('S');
+  };
+  button.addEventListener('pointerup', release);
+  button.addEventListener('pointercancel', release);
+  button.addEventListener('pointerleave', release);
+}
+
+$('stop').addEventListener('pointerdown', () => halt('S'));
+$('estop').addEventListener('pointerdown', () => halt('X'));
+$('latch').addEventListener('change', () => { if (!$('latch').checked && heldButton) halt('S'); });
+
+function setSpeed(char) {
+  $('low').classList.toggle('active', char === '1');
+  $('high').classList.toggle('active', char === '2');
+  send(char);
+}
+$('low').addEventListener('click', () => setSpeed('1'));
+$('high').addEventListener('click', () => setSpeed('2'));
+
+function onDisconnected() {
+  stopRepeating();                 // reconnecting must not restart movement
+  characteristic = null;
+  $('latch').checked = false;
+  $('status').textContent = 'Not connected';
+  log('disconnected');
+}
+
+$('connect').addEventListener('click', async () => {
+  if (!navigator.bluetooth) {
+    $('status').textContent = 'Web Bluetooth unavailable. Use Chrome and an https link.';
+    return;
+  }
+  try {
+    $('status').textContent = 'Choose your robot...';
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'ECE314L' }],
+      optionalServices: [SERVICE]
+    });
+    device.removeEventListener('gattserverdisconnected', onDisconnected);
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+    $('status').textContent = 'Connecting...';
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE);
+    characteristic = await service.getCharacteristic(SERIAL_CHAR);
+    $('status').textContent = 'Connected to ' + device.name;
+    log('connected');
+    setSpeed($('high').classList.contains('active') ? '2' : '1');
+  } catch (err) {
+    $('status').textContent = 'Connect failed: ' + err.message;
+  }
+});
+
+$('disconnect').addEventListener('click', () => {
+  halt('S');
+  writeChain.then(() => device && device.gatt.disconnect());
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && timer) halt('S');
+});
+document.addEventListener('contextmenu', event => event.preventDefault());
+</script>
+</body>
+</html>
